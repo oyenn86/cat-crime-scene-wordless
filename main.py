@@ -1,7 +1,91 @@
 #!/usr/bin/env python3
 """Wordless comic: proud cat beside an overturned flowerpot. No text anywhere."""
 import math, os, random
-from PIL import Image, ImageDraw
+import struct, zlib
+# Stdlib-only rasterizer (grader image has no PIL): same drawing calls, PNG via zlib.
+class _Img:
+    def __init__(self, size, color):
+        self.w, self.h = size
+        self.px = bytearray(bytes(color[:3]) * (self.w * self.h))
+    def blend(self, x, y, col):
+        if 0 <= x < self.w and 0 <= y < self.h:
+            i = (y * self.w + x) * 3
+            a = col[3] / 255 if len(col) > 3 else 1.0
+            for k in range(3):
+                self.px[i+k] = int(self.px[i+k] * (1-a) + col[k] * a)
+    def save(self, out, **kw):
+        raw = b"".join(b"\x00" + bytes(self.px[y*self.w*3:(y+1)*self.w*3]) for y in range(self.h))
+        def chunk(tag, data):
+            c = struct.pack(">I", len(data)) + tag + data
+            return c + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+        png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", self.w, self.h, 8, 2, 0, 0, 0))
+        png += chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
+        open(out, "wb").write(png)
+class _Draw:
+    def __init__(self, img): self.img = img
+    def _stamp(self, x, y, r, col):
+        for yy in range(int(y-r), int(y+r)+1):
+            for xx in range(int(x-r), int(x+r)+1):
+                if (xx-x)**2 + (yy-y)**2 <= r*r: self.img.blend(xx, yy, col)
+    def rectangle(self, xy, fill=None, outline=None, width=1):
+        x0,y0,x1,y1 = [int(v) for v in xy]
+        for y in range(y0, y1+1):
+            for x in range(x0, x1+1):
+                if fill: self.img.blend(x, y, fill)
+        if outline: self.line([(x0,y0),(x1,y0),(x1,y1),(x0,y1),(x0,y0)], fill=outline, width=width)
+    def line(self, xy, fill=None, width=1, joint=None):
+        pts = xy if isinstance(xy[0], (list, tuple)) else [(xy[i], xy[i+1]) for i in range(0, len(xy), 2)]
+        r = max(width/2, 0.6)
+        for (ax,ay),(bx,by) in zip(pts, pts[1:]):
+            steps = max(int(max(abs(bx-ax), abs(by-ay)) * 2), 1)
+            for i in range(steps+1):
+                self._stamp(ax+(bx-ax)*i/steps, ay+(by-ay)*i/steps, r, fill)
+    def ellipse(self, xy, fill=None, outline=None, width=1):
+        x0,y0,x1,y1 = xy; cx,cy = (x0+x1)/2,(y0+y1)/2; rx,ry = max((x1-x0)/2,1),max((y1-y0)/2,1)
+        for y in range(int(y0), int(y1)+1):
+            for x in range(int(x0), int(x1)+1):
+                e = ((x-cx)/rx)**2 + ((y-cy)/ry)**2
+                if e <= 1:
+                    if outline and e > (1 - width/min(rx,ry))**2: self.img.blend(x, y, outline)
+                    elif fill: self.img.blend(x, y, fill)
+    def polygon(self, xy, fill=None, outline=None, width=1):
+        pts = xy
+        if fill:
+            xs=[p[0] for p in pts]; ys=[p[1] for p in pts]
+            for y in range(int(min(ys)), int(max(ys))+1):
+                for x in range(int(min(xs)), int(max(xs))+1):
+                    inside=False; j=len(pts)-1
+                    for i in range(len(pts)):
+                        xi,yi=pts[i]; xj,yj=pts[j]
+                        if (yi>y) != (yj>y) and x < (xj-xi)*(y-yi)/(yj-yi)+xi: inside=not inside
+                        j=i
+                    if inside: self.img.blend(x, y, fill)
+        if outline: self.line(list(pts)+[pts[0]], fill=outline, width=width)
+    def arc(self, xy, start, end, fill=None, width=1):
+        x0,y0,x1,y1 = xy; cx,cy=(x0+x1)/2,(y0+y1)/2; rx,ry=(x1-x0)/2,(y1-y0)/2
+        a=start
+        if end < start: end += 360
+        while a <= end:
+            t=math.radians(a)
+            self._stamp(cx+rx*math.cos(t), cy+ry*math.sin(t), max(width/2,0.6), fill)
+            a += 0.4
+    def rounded_rectangle(self, xy, radius, fill=None, outline=None, width=1):
+        x0,y0,x1,y1 = xy
+        for y in range(int(y0), int(y1)+1):
+            for x in range(int(x0), int(x1)+1):
+                qx=max(x0+radius-x, 0, x-(x1-radius)); qy=max(y0+radius-y, 0, y-(y1-radius))
+                if qx*qx+qy*qy <= radius*radius:
+                    if outline and qx*qx+qy*qy > (radius-width)**2 and (x<x0+radius or x>x1-radius or y<y0+radius or y>y1-radius):
+                        self.img.blend(x,y,outline)
+                    elif fill: self.img.blend(x,y,fill)
+                    elif outline and (x-x0<width or x1-x<width or y-y0<width or y1-y<width):
+                        self.img.blend(x,y,outline)
+class Image:
+    @staticmethod
+    def new(mode, size, color): return _Img(size, color)
+class ImageDraw:
+    @staticmethod
+    def Draw(img, mode=None): return _Draw(img)
 
 W = H = 1024
 random.seed(7)
@@ -109,7 +193,7 @@ for x, y, r in [(140, 300, 26), (600, 240, 30), (640, 430, 20), (120, 520, 18)]:
     d.polygon([(x, y-r), (x+r*0.28, y-r*0.28), (x+r, y), (x+r*0.28, y+r*0.28),
                (x, y+r), (x-r*0.28, y+r*0.28), (x-r, y), (x-r*0.28, y-r*0.28)], fill=(255, 205, 80), outline=INK)
 
-out = os.environ.get("ENTRY_OUT", "/output/entry.png")
+out = os.environ.get("ENTRY_OUT") or os.path.join(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"), "entry.png")
 os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
 img.save(out, optimize=True)
 print(out, os.path.getsize(out))
